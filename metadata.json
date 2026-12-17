@@ -1,0 +1,8 @@
+{
+  "name": "The Vault",
+  "description": "Premium AI-powered trading analysis platform with real-time markets, signal engines, and interactive charts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public user profile properties.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "The unique Firebase UID of the user." },
+        "displayName": { "type": "string", "description": "Display name of the user." },
+        "photoURL": { "type": "string", "description": "URL of user photo avatar." }
+      },
+      "required": ["uid"]
+    },
+    "JournalTrade": {
+      "title": "JournalTrade",
+      "description": "A single logged trade record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Trade ID." },
+        "ownerId": { "type": "string", "description": "The UID of the user who owns this trade." },
+        "symbol": { "type": "string", "description": "Asset ticker symbol." },
+        "category": { "type": "string", "enum": ["Forex", "Crypto", "Stocks", "Futures"], "description": "Market sector category." },
+        "direction": { "type": "string", "enum": ["BUY", "SELL"], "description": "Trade buy or sell direction." },
+        "entryPrice": { "type": "number", "description": "Entry execution rate." },
+        "exitPrice": { "type": "number", "description": "Exit closing rate." },
+        "size": { "type": "number", "description": "Execution lot size or contract amount." },
+        "date": { "type": "string", "format": "date", "description": "Date string in JHB / South Africa timezone context." },
+        "pnlPercent": { "type": "number", "description": "Percentage profit and loss calculation." },
+        "notes": { "type": "string", "description": "Reflective technical journal logs." }
+      },
+      "required": ["id", "ownerId", "symbol", "category", "direction", "entryPrice", "exitPrice", "size", "pnlPercent", "notes"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single research or general conversation chat message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Message unique identifier." },
+        "ownerId": { "type": "string", "description": "The UID of the user who sent or owns this session message." },
+        "role": { "type": "string", "enum": ["user", "model"], "description": "Message sender role type." },
+        "text": { "type": "string", "description": "Content of the message." },
+        "timestamp": { "type": "string", "description": "Formatted time representation." }
+      },
+      "required": ["id", "ownerId", "role", "text", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/public/profile": {
+      "schema": "UserPublic",
+      "description": "User profile with display name and authentication ID."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": "JournalTrade",
+      "description": "User journal trade ledger list."
+    },
+    "/users/{userId}/chatHistory/{messageId}": {
+      "schema": "ChatMessage",
+      "description": "Individual historical conversational nodes per user."
+    }
+  }
+}

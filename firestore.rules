@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Catch-all Security Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Security Abstraction Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'google.com');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // 3. Schema Data Blueprint Invariant Verifications
+    function isValidUserPublic(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL'])
+          && data.keys().size() == 3
+          && data.uid is string && data.uid.size() <= 128
+          && data.displayName is string && data.displayName.size() <= 128
+          && data.photoURL is string && data.photoURL.size() <= 512;
+    }
+
+    function isValidJournalTrade(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'symbol', 'category', 'direction', 'entryPrice', 'exitPrice', 'size', 'date', 'pnlPercent', 'notes'])
+          && data.keys().size() == 11
+          && data.id is string && data.id.size() <= 128
+          && data.ownerId is string && data.ownerId.size() <= 128
+          && data.symbol is string && data.symbol.size() <= 32
+          && (data.category == 'Forex' || data.category == 'Crypto' || data.category == 'Stocks' || data.category == 'Futures')
+          && (data.direction == 'BUY' || data.direction == 'SELL')
+          && data.entryPrice is number
+          && data.exitPrice is number
+          && data.size is number
+          && data.date is string && data.date.size() <= 24
+          && data.pnlPercent is number
+          && data.notes is string && data.notes.size() <= 2048;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'role', 'text', 'timestamp'])
+          && data.keys().size() >= 5 && data.keys().size() <= 6
+          && data.id is string && data.id.size() <= 128
+          && data.ownerId is string && data.ownerId.size() <= 128
+          && (data.role == 'user' || data.role == 'model')
+          && data.text is string && data.text.size() <= 10000
+          && data.timestamp is string && data.timestamp.size() <= 32;
+    }
+
+    // 4. Secured Path Match Modules
+    match /users/{userId}/public/profile {
+      allow get: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isEmailVerified() && isValidUserPublic(incoming()) && incoming().uid == request.auth.uid;
+    }
+
+    match /users/{userId}/trades/{tradeId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isEmailVerified() && isValidId(tradeId) && isValidJournalTrade(incoming()) 
+                     && incoming().ownerId == request.auth.uid && incoming().id == tradeId;
+      allow update: if isOwner(userId) && isEmailVerified() && isValidId(tradeId) && isValidJournalTrade(incoming()) 
+                     && incoming().ownerId == existing().ownerId && incoming().id == existing().id
+                     && incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'exitPrice', 'pnlPercent', 'entryPrice', 'size', 'direction', 'symbol', 'category', 'date']);
+      allow delete: if isOwner(userId) && isEmailVerified();
+    }
+
+    match /users/{userId}/chatHistory/{messageId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isEmailVerified() && isValidId(messageId) && isValidChatMessage(incoming()) 
+                     && incoming().ownerId == request.auth.uid && incoming().id == messageId;
+      allow delete: if isOwner(userId) && isEmailVerified();
+    }
+  }
+}
