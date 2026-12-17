@@ -30,6 +30,7 @@ import LiveCandleChart from "./components/LiveCandleChart";
 import SignalDashboard from "./components/SignalDashboard";
 import BrokerLinkModal, { BrokerStatusResponse } from "./components/BrokerLinkModal";
 import PairSelectorModal from "./components/PairSelectorModal";
+import MarketNewsCalendar from "./components/MarketNewsCalendar";
 import {
   Zap,
   RefreshCw,
@@ -46,22 +47,10 @@ import {
   BookOpen,
   LayoutDashboard,
   Newspaper,
-  SlidersHorizontal,
-  ExternalLink,
 } from "lucide-react";
 
 type DrawerTab = "signals" | "trades" | "news" | "console" | "telemetry" | null;
 type MainView = "chart" | "dashboard";
-
-interface MarketNewsItem {
-  id: string;
-  title: string;
-  link: string;
-  source: string;
-  publishedAt: string;
-  category: "Gold & FX" | "Crypto" | "Macro";
-  summary: string;
-}
 
 const INTERVAL_OPTIONS = [
   { api: "1min", label: "1 min", short: "1m" },
@@ -118,31 +107,13 @@ export default function App() {
   const [isBrokerModalOpen, setIsBrokerModalOpen] = useState(false);
   const [isPairPickerOpen, setIsPairPickerOpen] = useState(false);
   const [isExecutingOrder, setIsExecutingOrder] = useState(false);
-  const [newsItems, setNewsItems] = useState<MarketNewsItem[]>([]);
+  const [newsRefreshTick, setNewsRefreshTick] = useState(0);
   const [isNewsLoading, setIsNewsLoading] = useState(false);
-  const [newsCategoryFilter, setNewsCategoryFilter] = useState<"ALL" | "Gold & FX" | "Crypto">("ALL");
   const [executionToast, setExecutionToast] = useState<{
     type: "success" | "error" | "info";
     title: string;
     detail: string;
   } | null>(null);
-
-  const fetchMarketNews = async (forceRefresh = false) => {
-    setIsNewsLoading(true);
-    try {
-      const res = await fetch(`/api/news${forceRefresh ? "?refresh=1" : ""}`);
-      if (res.ok) {
-        const data = (await res.json()) as { items?: MarketNewsItem[] };
-        if (Array.isArray(data.items)) {
-          setNewsItems(data.items);
-        }
-      }
-    } catch {
-      // Non-fatal
-    } finally {
-      setIsNewsLoading(false);
-    }
-  };
 
   const showToast = (
     type: "success" | "error" | "info",
@@ -849,13 +820,7 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => {
-                const opening = activeDrawer !== "news";
-                toggleDrawer("news");
-                if (opening && newsItems.length === 0) {
-                  fetchMarketNews();
-                }
-              }}
+              onClick={() => toggleDrawer("news")}
               className={`relative w-full py-2.5 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
                 activeDrawer === "news"
                   ? "text-[#00E58A] bg-[#00E58A]/8"
@@ -890,27 +855,58 @@ export default function App() {
 
       {/* 2. Sleek Sliding Drawer Panel */}
       {activeDrawer && (
-        <section className="w-[300px] sm:w-[320px] bg-[#0D1011] border-r border-[#202827] flex flex-col shrink-0 z-30 absolute lg:static left-[72px] top-0 bottom-0 shadow-2xl lg:shadow-none">
+        <section
+          className={`${
+            activeDrawer === "news" ? "w-[min(calc(100vw-72px),360px)] sm:w-[396px]" : "w-[300px] sm:w-[320px]"
+          } bg-[#0D1011] border-r border-[#202827] flex flex-col shrink-0 z-30 absolute lg:static left-[72px] top-0 bottom-0 shadow-2xl lg:shadow-none`}
+        >
           {/* Drawer Header */}
-          <div className="h-14 px-5 border-b border-[#202827] flex items-center justify-between shrink-0">
-            <h2 className="text-base font-semibold text-[#F5F7F6] tracking-tight">
-              {activeDrawer === "signals" && "Active Signal"}
-              {activeDrawer === "trades" && "Trade Ledger"}
-              {activeDrawer === "news" && "Market News"}
-              {activeDrawer === "console" && "Vault Node Console"}
-              {activeDrawer === "telemetry" && "System & Help"}
-            </h2>
-            <button
-              onClick={() => setActiveDrawer(null)}
-              className="w-8 h-8 rounded-lg hover:bg-[#111516] text-[#899591] hover:text-[#F5F7F6] flex items-center justify-center cursor-pointer transition-colors"
-              aria-label="Close panel"
-            >
-              <X className="w-4.5 h-4.5" />
-            </button>
+          <div className="h-14 px-5 border-b border-[#202827] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-baseline gap-2 min-w-0">
+              <h2 className="text-base font-semibold text-[#F5F7F6] tracking-tight whitespace-nowrap">
+                {activeDrawer === "signals" && "Active Signal"}
+                {activeDrawer === "trades" && "Trade Ledger"}
+                {activeDrawer === "news" && "Market News"}
+                {activeDrawer === "console" && "Vault Node Console"}
+                {activeDrawer === "telemetry" && "System & Help"}
+              </h2>
+              {activeDrawer === "news" && (
+                <span className="text-[11px] font-mono text-[#899591] whitespace-nowrap">
+                  USD · SAST
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {activeDrawer === "news" && (
+                <button
+                  type="button"
+                  onClick={() => setNewsRefreshTick((t) => t + 1)}
+                  disabled={isNewsLoading}
+                  className="w-8 h-8 rounded-lg hover:bg-[#111516] text-[#899591] hover:text-[#00E58A] flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                  aria-label="Refresh USD economic calendar"
+                  title="Refresh USD economic calendar"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isNewsLoading ? "animate-spin text-[#00E58A]" : ""}`} />
+                </button>
+              )}
+              <button
+                onClick={() => setActiveDrawer(null)}
+                className="w-8 h-8 rounded-lg hover:bg-[#111516] text-[#899591] hover:text-[#F5F7F6] flex items-center justify-center cursor-pointer transition-colors"
+                aria-label="Close panel"
+              >
+                <X className="w-4.5 h-4.5" />
+              </button>
+            </div>
           </div>
 
           {/* Drawer Body */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+          <div
+            className={
+              activeDrawer === "news"
+                ? "flex-1 flex flex-col min-h-0 overflow-hidden"
+                : "flex-1 overflow-y-auto p-4 space-y-3.5"
+            }
+          >
             {/* SIGNALS DRAWER */}
             {activeDrawer === "signals" && (
               <>
@@ -995,31 +991,19 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <button
-                        onClick={() => handleLogTrade()}
-                        disabled={isExecutingOrder}
-                        className="py-2.5 px-3 bg-[#00E58A] hover:bg-[#00cc7a] text-[#090B0C] font-bold text-xs rounded-xl cursor-pointer transition-all shadow-[0_0_16px_rgba(0,229,138,0.22)] disabled:opacity-60 flex items-center justify-center gap-1.5"
-                        title={
-                          brokerStatus.connected
-                            ? `Execute live trade on ${brokerStatus.provider === "ctrader" ? "cTrader" : "Deriv"} & log signal`
-                            : "Log signal to ledger (link a broker for live trade execution)"
-                        }
-                      >
-                        {isExecutingOrder && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                        <span>{isExecutingOrder ? "Placing..." : "Log Signal"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setIsPairPickerOpen(true)}
-                        className="py-2.5 px-3 bg-[#111516] hover:bg-[#171d1e] border border-[#202827] hover:border-[#00E58A]/45 text-[#F5F7F6] font-semibold text-xs rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1.5"
-                        title="Select pairs to watch — added to Dashboard when a signal pops up"
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5 text-[#00E58A]" />
-                        <span>Pairs ({engineState.watchedSymbols.length})</span>
-                      </button>
-                    </div>
+                    <button
+                      onClick={() => handleLogTrade()}
+                      disabled={isExecutingOrder}
+                      className="w-full py-2.5 px-3 bg-[#00E58A] hover:bg-[#00cc7a] text-[#090B0C] font-bold text-xs rounded-xl cursor-pointer transition-all shadow-[0_0_16px_rgba(0,229,138,0.22)] disabled:opacity-60 flex items-center justify-center gap-1.5"
+                      title={
+                        brokerStatus.connected
+                          ? `Execute live trade on ${brokerStatus.provider === "ctrader" ? "cTrader" : "Deriv"} & log signal`
+                          : "Log signal to ledger (link a broker for live trade execution)"
+                      }
+                    >
+                      {isExecutingOrder && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{isExecutingOrder ? "Placing..." : "Log Signal"}</span>
+                    </button>
                   </div>
                 ) : (
                   <div className="bg-[#111516] border border-[#202827] rounded-xl p-6 text-center space-y-3">
@@ -1119,86 +1103,12 @@ export default function App() {
               </div>
             )}
 
-            {/* NEWS DRAWER */}
+            {/* NEWS DRAWER — USD ECONOMIC CALENDAR */}
             {activeDrawer === "news" && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center bg-[#111516] border border-[#202827] rounded-xl p-0.5 text-[11px]">
-                    {(["ALL", "Gold & FX", "Crypto"] as const).map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setNewsCategoryFilter(cat)}
-                        className={`px-2.5 py-1 rounded-lg font-medium cursor-pointer transition-colors ${
-                          newsCategoryFilter === cat
-                            ? "bg-[#00E58A]/15 text-[#00E58A]"
-                            : "text-[#899591] hover:text-[#F5F7F6]"
-                        }`}
-                      >
-                        {cat === "ALL" ? "All" : cat}
-                      </button>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => fetchMarketNews(true)}
-                    disabled={isNewsLoading}
-                    className="p-2 rounded-xl bg-[#111516] hover:bg-[#171d1e] border border-[#202827] text-[#899591] hover:text-[#00E58A] cursor-pointer transition-colors disabled:opacity-50"
-                    title="Refresh live headlines"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isNewsLoading ? "animate-spin text-[#00E58A]" : ""}`} />
-                  </button>
-                </div>
-
-                {isNewsLoading && newsItems.length === 0 ? (
-                  <div className="bg-[#111516] border border-[#202827] rounded-xl p-6 text-center space-y-2">
-                    <RefreshCw className="w-5 h-5 text-[#00E58A] animate-spin mx-auto" />
-                    <div className="text-xs text-[#899591]">Fetching live market headlines...</div>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {newsItems
-                      .filter((n) => newsCategoryFilter === "ALL" || n.category === newsCategoryFilter)
-                      .map((item) => (
-                        <a
-                          key={item.id}
-                          href={item.link}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block bg-[#111516] hover:bg-[#151b1c] border border-[#202827] hover:border-[#00E58A]/45 rounded-xl p-3.5 space-y-1.5 transition-colors group"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[#899591]">
-                            <span className="text-[#00E58A] font-semibold">{item.source}</span>
-                            <span>
-                              {new Date(item.publishedAt).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
-                            </span>
-                          </div>
-                          <div className="text-xs font-semibold text-[#F5F7F6] group-hover:text-[#00E58A] leading-snug transition-colors flex items-start justify-between gap-2">
-                            <span>{item.title}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0 mt-0.5 opacity-50 group-hover:opacity-100" />
-                          </div>
-                          <p className="text-[11px] text-[#899591] line-clamp-2 leading-relaxed">
-                            {item.summary}
-                          </p>
-                        </a>
-                      ))}
-                    {!isNewsLoading &&
-                      newsItems.filter((n) => newsCategoryFilter === "ALL" || n.category === newsCategoryFilter).length ===
-                        0 && (
-                        <div className="bg-[#111516] border border-dashed border-[#202827] rounded-xl p-6 text-center space-y-2">
-                          <Newspaper className="w-5 h-5 text-[#899591] mx-auto" />
-                          <div className="text-xs font-semibold text-[#F5F7F6]">No Headlines Loaded</div>
-                          <p className="text-[11px] text-[#899591]">
-                            Click refresh above to fetch the latest Gold, Forex, and Crypto headlines.
-                          </p>
-                        </div>
-                      )}
-                  </div>
-                )}
-              </div>
+              <MarketNewsCalendar
+                refreshTrigger={newsRefreshTick}
+                onLoadingChange={setIsNewsLoading}
+              />
             )}
 
             {/* CONSOLE DRAWER (always runs in background, click to open/close) */}

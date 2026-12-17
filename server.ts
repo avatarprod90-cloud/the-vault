@@ -253,12 +253,21 @@ app.get("/api/twelvedata", async (req, res) => {
   if (apikey.startsWith("'") && apikey.endsWith("'")) {
     apikey = apikey.slice(1, -1).trim();
   }
-  // Fall back to default key if empty, placeholder, invalid, or wrong length (Twelve Data utilizes 32 hex chars)
+  // Serve cached simulation fallback anchored to public spot rates when no valid Twelve Data API key is configured
   if (!apikey || apikey.length !== 32 || apikey.toLowerCase() === "undefined" || apikey.toLowerCase() === "null" || apikey.toUpperCase().startsWith("MY_") || apikey.toLowerCase().includes("placeholder")) {
-    apikey = "695d421c2d994867a121cfedfb554be8";
+    const simCacheKey = `${requestedSymbol}_${requestedInterval}_${requestedSize}_sim`;
+    const nowSim = Date.now();
+    const cachedSim = twelvedataCache.get(simCacheKey);
+    if (cachedSim && nowSim - cachedSim.timestamp < CACHE_TTL_MS) {
+      return res.json(cachedSim.data);
+    }
+    const anchor = await fetchPublicSpotAnchor(requestedSymbol);
+    const simulatedFallback = generateSimulationResponse(requestedSymbol, requestedInterval, requestedSize, anchor);
+    twelvedataCache.set(simCacheKey, { timestamp: nowSim, data: simulatedFallback });
+    return res.json(simulatedFallback);
   }
 
-  const cacheKey = `${requestedSymbol}_${requestedInterval}_${requestedSize}_${apikey}`;
+  const cacheKey = `${requestedSymbol}_${requestedInterval}_${requestedSize}_${apikey.slice(0, 6)}`;
   const now = Date.now();
   const cachedItem = twelvedataCache.get(cacheKey);
 
@@ -1288,6 +1297,525 @@ app.get("/api/news", async (req, res) => {
   }
 
   res.json({ items: newsCache.items });
+});
+
+// ---------- USD ECONOMIC CALENDAR FEED (FOREXFACTORY OFFICIAL FEED + LIVE ACTUALS) ----------
+
+export type CalendarRange = "yesterday" | "today" | "tomorrow" | "this_week" | "next_week";
+
+interface EconomicCalendarEvent {
+  id: string;
+  title: string;
+  currency: "USD";
+  dateUtc: string;
+  dateKey: string; // YYYY-MM-DD in Africa/Johannesburg
+  dayLabel: string; // e.g. Thu, 17 Dec
+  timeJhb: string; // e.g. 15:30 or All Day
+  isAllDay: boolean;
+  isTentative: boolean;
+  impact: 0 | 1 | 2 | 3; // 0=None, 1=Low, 2=Medium, 3=High
+  actual: string | null;
+  consensus: string | null;
+  previous: string | null;
+  revised: string | null;
+  actualStatus: "better" | "worse" | "neutral" | "pending";
+  url: string;
+}
+
+const JHB_TIMEZONE = "Africa/Johannesburg";
+const FXSTREET_CACHE_TTL_MS = 60_000;
+const FF_XML_CACHE_TTL_MS = 10 * 60_000; // FairEconomy CDN limits bursts (~2 req / 5 min)
+const MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const STOP_WORDS = new Set(["us", "u", "s", "m", "q", "y", "the", "of", "and", "in", "for", "on", "to"]);
+
+const fxStreetCache: {
+  timestamp: number;
+  windowKey: string;
+  events: EconomicCalendarEvent[];
+} = {
+  timestamp: 0,
+  windowKey: "",
+  events: [],
+};
+
+const forexFactoryCache: {
+  timestamp: number;
+  blockedUntil: number;
+  events: EconomicCalendarEvent[];
+} = {
+  timestamp: 0,
+  blockedUntil: 0,
+  events: [],
+};
+
+function toJhbDateKey(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: JHB_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function shiftDateKey(dateKey: string, deltaDays: number): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+function getDateKeyWeekday(dateKey: string): number {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+function buildForexFactoryDayUrl(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const mon = (MONTH_ABBR[(m || 1) - 1] || "jan").toLowerCase();
+  return `https://www.forexfactory.com/calendar?day=${mon}${d}.${y}`;
+}
+
+function countDecimals(val: number): number {
+  if (!Number.isFinite(val) || Math.floor(val) === val) return 0;
+  const str = String(val);
+  if (str.includes("e-")) return parseInt(str.split("e-")[1], 10) || 0;
+  return str.split(".")[1]?.length || 0;
+}
+
+function formatCalendarValue(
+  raw: number | null | undefined,
+  decimals: number,
+  unit: string | null | undefined,
+  potency: string | null | undefined
+): string | null {
+  if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) return null;
+  const num = Number(raw);
+  const isNeg = num < 0;
+  const absFormatted = Math.abs(num).toFixed(decimals);
+  const pot = potency && potency !== "ZERO" && ["K", "M", "B", "T"].includes(potency) ? potency : "";
+  const prefix = unit === "$" ? "$" : "";
+  const suffix = unit && unit !== "$" ? unit : "";
+  return `${isNeg ? "-" : ""}${prefix}${absFormatted}${pot}${suffix}`;
+}
+
+function appendPeriodSuffix(name: string, periodType: string | null | undefined, periodDateUtc: string | null | undefined): string {
+  const clean = name.trim();
+  if (!periodDateUtc) return clean;
+  const dt = new Date(periodDateUtc);
+  if (Number.isNaN(dt.getTime())) return clean;
+  if (periodType === "MONTH") {
+    const abbr = MONTH_ABBR[dt.getUTCMonth()];
+    if (abbr && !clean.includes(`(${abbr})`)) return `${clean} (${abbr})`;
+  } else if (periodType === "QUARTER") {
+    const q = `Q${Math.floor(dt.getUTCMonth() / 3) + 1}`;
+    if (!clean.includes(`(${q})`)) return `${clean} (${q})`;
+  }
+  return clean;
+}
+
+function mapVolatilityToImpact(volatility: unknown): 0 | 1 | 2 | 3 {
+  const v = String(volatility || "").toUpperCase();
+  if (v === "HIGH") return 3;
+  if (v === "MEDIUM") return 2;
+  if (v === "LOW") return 1;
+  return 0;
+}
+
+function formatEventMeta(eventDate: Date, isAllDay: boolean, isTentative: boolean) {
+  const dateKey = toJhbDateKey(eventDate);
+  const dayLabel = new Intl.DateTimeFormat("en-GB", {
+    timeZone: JHB_TIMEZONE,
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  }).format(eventDate);
+  const timeJhb = isAllDay
+    ? "All Day"
+    : isTentative
+    ? "Tent."
+    : new Intl.DateTimeFormat("en-GB", {
+        timeZone: JHB_TIMEZONE,
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).format(eventDate);
+  return { dateKey, dayLabel, timeJhb };
+}
+
+function tokenizeEventTitle(title: string): Set<string> {
+  const cleaned = title
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  const tokens = cleaned
+    .split(/\s+/)
+    .filter((tok) => tok.length > 1 && !STOP_WORDS.has(tok));
+  return new Set(tokens);
+}
+
+function findMatchingLiveEvent(
+  target: EconomicCalendarEvent,
+  candidates: EconomicCalendarEvent[]
+): EconomicCalendarEvent | null {
+  const targetMs = new Date(target.dateUtc).getTime();
+  const targetTokens = tokenizeEventTitle(target.title);
+  if (targetTokens.size === 0 || Number.isNaN(targetMs)) return null;
+
+  let best: EconomicCalendarEvent | null = null;
+  let bestScore = 0;
+
+  for (const cand of candidates) {
+    const candMs = new Date(cand.dateUtc).getTime();
+    if (Number.isNaN(candMs) || Math.abs(candMs - targetMs) > 5 * 60_000) continue;
+    const candTokens = tokenizeEventTitle(cand.title);
+    if (candTokens.size === 0) continue;
+    let shared = 0;
+    for (const tok of targetTokens) {
+      if (candTokens.has(tok)) shared++;
+    }
+    if (shared === 0) continue;
+    const score = (2 * shared) / (targetTokens.size + candTokens.size);
+    if (score >= 0.45 && score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+function parseForexFactoryXmlUtc(dateStr: string, timeStr: string): {
+  date: Date | null;
+  isAllDay: boolean;
+  isTentative: boolean;
+} {
+  const dm = dateStr.trim().match(/^(\d{2})-(\d{2})-(\d{4})$/);
+  if (!dm) return { date: null, isAllDay: false, isTentative: false };
+  const month = Number(dm[1]) - 1;
+  const day = Number(dm[2]);
+  const year = Number(dm[3]);
+  const lower = timeStr.trim().toLowerCase();
+  if (!lower || lower === "all day" || lower.startsWith("day ")) {
+    return { date: new Date(Date.UTC(year, month, day, 0, 0, 0)), isAllDay: true, isTentative: false };
+  }
+  if (lower === "tentative") {
+    return { date: new Date(Date.UTC(year, month, day, 12, 0, 0)), isAllDay: false, isTentative: true };
+  }
+  const tm = lower.match(/^(\d{1,2}):(\d{2})(am|pm)$/);
+  if (!tm) {
+    return { date: new Date(Date.UTC(year, month, day, 12, 0, 0)), isAllDay: false, isTentative: true };
+  }
+  let hour = Number(tm[1]);
+  const minute = Number(tm[2]);
+  if (tm[3] === "am") {
+    if (hour === 12) hour = 0;
+  } else if (hour !== 12) {
+    hour += 12;
+  }
+  return { date: new Date(Date.UTC(year, month, day, hour, minute, 0)), isAllDay: false, isTentative: false };
+}
+
+async function fetchForexFactoryUsdXml(nowMs: number): Promise<EconomicCalendarEvent[] | null> {
+  if (nowMs < forexFactoryCache.blockedUntil) {
+    return forexFactoryCache.events.length > 0 ? forexFactoryCache.events : null;
+  }
+
+  const resp = await fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.xml", {
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; TheVaultTerminal/1.0)", Accept: "application/xml,text/xml" },
+    signal: AbortSignal.timeout(5500),
+  });
+
+  if (resp.status === 429) {
+    const retryAfter = parseInt(resp.headers.get("retry-after") || "300", 10);
+    forexFactoryCache.blockedUntil = nowMs + Math.max(60, Number.isFinite(retryAfter) ? retryAfter : 300) * 1000;
+    console.warn(`[Calendar] ForexFactory XML rate-limited (429). Backing off for ${retryAfter || 300}s.`);
+    return forexFactoryCache.events.length > 0 ? forexFactoryCache.events : null;
+  }
+
+  if (!resp.ok) {
+    throw new Error(`ForexFactory XML HTTP ${resp.status}`);
+  }
+
+  const xml = await resp.text();
+  const blocks = xml.match(/<event\b[^>]*>[\s\S]*?<\/event>/gi) || [];
+  const events: EconomicCalendarEvent[] = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const readTag = (tag: string) =>
+      decodeXmlEntities(block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"))?.[1] || "");
+
+    const country = readTag("country").toUpperCase();
+    if (country !== "USD") continue;
+
+    const title = readTag("title");
+    if (!title) continue;
+
+    const dateStr = readTag("date");
+    const timeStr = readTag("time");
+    const parsed = parseForexFactoryXmlUtc(dateStr, timeStr);
+    if (!parsed.date || Number.isNaN(parsed.date.getTime())) continue;
+
+    const impactStr = readTag("impact").toLowerCase();
+    const isAllDay = parsed.isAllDay || impactStr === "holiday";
+    const impact: 0 | 1 | 2 | 3 =
+      impactStr === "high" ? 3 : impactStr === "medium" ? 2 : impactStr === "low" ? 1 : 0;
+
+    const forecast = readTag("forecast") || null;
+    const previous = readTag("previous") || null;
+    const rawUrl = readTag("url");
+    const { dateKey, dayLabel, timeJhb } = formatEventMeta(parsed.date, isAllDay, parsed.isTentative);
+    const url = rawUrl.startsWith("https://www.forexfactory.com/")
+      ? rawUrl
+      : buildForexFactoryDayUrl(dateKey);
+
+    events.push({
+      id: `ff-usd-${i}-${parsed.date.getTime()}-${title.slice(0, 16)}`,
+      title,
+      currency: "USD",
+      dateUtc: parsed.date.toISOString(),
+      dateKey,
+      dayLabel,
+      timeJhb,
+      isAllDay,
+      isTentative: parsed.isTentative,
+      impact,
+      actual: null,
+      consensus: forecast,
+      previous,
+      revised: null,
+      actualStatus: "pending",
+      url,
+    });
+  }
+
+  events.sort((a, b) => {
+    const diff = new Date(a.dateUtc).getTime() - new Date(b.dateUtc).getTime();
+    if (diff !== 0) return diff;
+    if (b.impact !== a.impact) return b.impact - a.impact;
+    return a.title.localeCompare(b.title);
+  });
+
+  forexFactoryCache.events = events;
+  forexFactoryCache.timestamp = nowMs;
+  forexFactoryCache.blockedUntil = 0;
+  return events;
+}
+
+async function fetchFxStreetUsdCalendar(startKey: string, endKey: string): Promise<EconomicCalendarEvent[]> {
+  const url = `https://calendar-api.fxstreet.com/en/api/v1/eventDates/${startKey}T00:00:00Z/${endKey}T23:59:59Z?countries=US`;
+  const resp = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (compatible; TheVaultTerminal/1.0)",
+      Accept: "application/json",
+      Origin: "https://www.fxstreet.com",
+      Referer: "https://www.fxstreet.com/",
+    },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!resp.ok) {
+    throw new Error(`FXStreet calendar HTTP ${resp.status}`);
+  }
+  const raw = (await resp.json()) as any[];
+  if (!Array.isArray(raw)) {
+    throw new Error("FXStreet calendar returned invalid payload");
+  }
+
+  const events: EconomicCalendarEvent[] = [];
+  for (const item of raw) {
+    if (String(item?.currencyCode || "").toUpperCase() !== "USD") continue;
+    if (String(item?.countryCode || "").toUpperCase() !== "US") continue;
+    const eventDate = new Date(item.dateUtc);
+    if (Number.isNaN(eventDate.getTime())) continue;
+
+    const nums = [item.actual, item.consensus, item.previous, item.revised].filter(
+      (n): n is number => typeof n === "number" && Number.isFinite(n)
+    );
+    const maxDec = Math.min(3, nums.reduce((acc, n) => Math.max(acc, countDecimals(n)), 0));
+    const unit = typeof item.unit === "string" ? item.unit : null;
+    const potency = typeof item.potency === "string" ? item.potency : null;
+
+    const actual = formatCalendarValue(item.actual, maxDec, unit, potency);
+    const consensus = formatCalendarValue(item.consensus, maxDec, unit, potency);
+    const previous = formatCalendarValue(item.previous, maxDec, unit, potency);
+    const revised = formatCalendarValue(item.revised, maxDec, unit, potency);
+
+    let actualStatus: EconomicCalendarEvent["actualStatus"] = "pending";
+    if (actual !== null) {
+      if (item.isBetterThanExpected === true) actualStatus = "better";
+      else if (item.isBetterThanExpected === false) actualStatus = "worse";
+      else actualStatus = "neutral";
+    }
+
+    const isAllDay = Boolean(item.isAllDay);
+    const isTentative = Boolean(item.isTentative);
+    const { dateKey, dayLabel, timeJhb } = formatEventMeta(eventDate, isAllDay, isTentative);
+
+    events.push({
+      id: String(item.id || `${item.eventId}-${item.dateUtc}`),
+      title: appendPeriodSuffix(String(item.name || "USD Economic Event"), item.periodType, item.periodDateUtc),
+      currency: "USD",
+      dateUtc: eventDate.toISOString(),
+      dateKey,
+      dayLabel,
+      timeJhb,
+      isAllDay,
+      isTentative,
+      impact: mapVolatilityToImpact(item.volatility),
+      actual,
+      consensus,
+      previous,
+      revised,
+      actualStatus,
+      url: buildForexFactoryDayUrl(dateKey),
+    });
+  }
+
+  events.sort((a, b) => {
+    const diff = new Date(a.dateUtc).getTime() - new Date(b.dateUtc).getTime();
+    if (diff !== 0) return diff;
+    if (b.impact !== a.impact) return b.impact - a.impact;
+    return a.title.localeCompare(b.title);
+  });
+  return events;
+}
+
+app.get("/api/economic-calendar", async (req, res) => {
+  const rawRange = typeof req.query["range"] === "string" ? req.query["range"] : "today";
+  const validRanges: CalendarRange[] = ["yesterday", "today", "tomorrow", "this_week", "next_week"];
+  const range: CalendarRange = validRanges.includes(rawRange as CalendarRange)
+    ? (rawRange as CalendarRange)
+    : "today";
+  const forceRefresh = req.query["refresh"] === "1";
+
+  const now = new Date();
+  const nowMs = now.getTime();
+  const todayKey = toJhbDateKey(now);
+  const yesterdayKey = shiftDateKey(todayKey, -1);
+  const tomorrowKey = shiftDateKey(todayKey, 1);
+  const mondayOffset = (getDateKeyWeekday(todayKey) + 6) % 7;
+  const thisWeekStart = shiftDateKey(todayKey, -mondayOffset);
+  const thisWeekEnd = shiftDateKey(thisWeekStart, 6);
+  const nextWeekStart = shiftDateKey(thisWeekStart, 7);
+  const nextWeekEnd = shiftDateKey(nextWeekStart, 6);
+
+  const earliestNeeded = yesterdayKey < thisWeekStart ? yesterdayKey : thisWeekStart;
+  const fetchStart = shiftDateKey(earliestNeeded, -1);
+  const fetchEnd = shiftDateKey(nextWeekEnd, 1);
+  const windowKey = `${fetchStart}_${fetchEnd}`;
+
+  let rangeStart = todayKey;
+  let rangeEnd = todayKey;
+  if (range === "yesterday") {
+    rangeStart = yesterdayKey;
+    rangeEnd = yesterdayKey;
+  } else if (range === "tomorrow") {
+    rangeStart = tomorrowKey;
+    rangeEnd = tomorrowKey;
+  } else if (range === "this_week") {
+    rangeStart = thisWeekStart;
+    rangeEnd = thisWeekEnd;
+  } else if (range === "next_week") {
+    rangeStart = nextWeekStart;
+    rangeEnd = nextWeekEnd;
+  }
+
+  // Refresh ForexFactory XML (primary for this week, 10-min TTL to respect CDN rate limit)
+  const ffFresh =
+    forexFactoryCache.events.length > 0 && nowMs - forexFactoryCache.timestamp < FF_XML_CACHE_TTL_MS;
+  let ffEvents: EconomicCalendarEvent[] | null = ffFresh ? forexFactoryCache.events : null;
+
+  // Refresh FXStreet feed (provides live Actual values, Next Week, and fallback during FF 429)
+  const fxFresh =
+    !forceRefresh &&
+    fxStreetCache.windowKey === windowKey &&
+    fxStreetCache.events.length > 0 &&
+    nowMs - fxStreetCache.timestamp < FXSTREET_CACHE_TTL_MS;
+  let fxEvents: EconomicCalendarEvent[] = fxFresh ? fxStreetCache.events : [];
+
+  const fetches: Promise<void>[] = [];
+
+  if (!ffFresh && range !== "next_week") {
+    fetches.push(
+      fetchForexFactoryUsdXml(nowMs)
+        .then((list) => {
+          ffEvents = list;
+        })
+        .catch((err: any) => {
+          console.warn("[Calendar] ForexFactory XML fetch failed:", err?.message || err);
+        })
+    );
+  }
+
+  if (!fxFresh) {
+    fetches.push(
+      fetchFxStreetUsdCalendar(fetchStart, fetchEnd)
+        .then((list) => {
+          fxStreetCache.events = list;
+          fxStreetCache.windowKey = windowKey;
+          fxStreetCache.timestamp = nowMs;
+          fxEvents = list;
+        })
+        .catch((err: any) => {
+          console.warn("[Calendar] Live actuals feed failed:", err?.message || err);
+        })
+    );
+  }
+
+  if (fetches.length > 0) {
+    await Promise.all(fetches);
+  }
+
+  const ffInRange =
+    ffEvents && ffEvents.length > 0
+      ? ffEvents.filter((ev) => ev.currency === "USD" && ev.dateKey >= rangeStart && ev.dateKey <= rangeEnd)
+      : [];
+
+  const fxInRange = fxEvents.filter(
+    (ev) => ev.currency === "USD" && ev.dateKey >= rangeStart && ev.dateKey <= rangeEnd
+  );
+
+  // Use ForexFactory feed whenever it covers the requested window (this week), enriched with live Actuals
+  let events: EconomicCalendarEvent[] = [];
+  let source: "forexfactory" | "extended" = "extended";
+  const ffCoversRange =
+    ffEvents !== null &&
+    ffEvents.length > 0 &&
+    range !== "next_week" &&
+    rangeStart >= shiftDateKey(thisWeekStart, -1) &&
+    rangeEnd <= thisWeekEnd;
+
+  if (ffCoversRange && (ffInRange.length > 0 || fxInRange.length === 0)) {
+    source = "forexfactory";
+    events = ffInRange.map((ev) => {
+      const match = findMatchingLiveEvent(ev, fxInRange);
+      if (!match) return ev;
+      return {
+        ...ev,
+        actual: match.actual,
+        actualStatus: match.actualStatus,
+        consensus: ev.consensus ?? match.consensus,
+        previous: ev.previous ?? match.previous,
+        revised: match.revised,
+      };
+    });
+  } else {
+    source = "extended";
+    events = fxInRange;
+  }
+
+  if (events.length === 0 && ffEvents === null && fxStreetCache.events.length === 0) {
+    res.status(502).json({ error: "Unable to load USD economic calendar right now.", events: [] });
+    return;
+  }
+
+  res.json({
+    range,
+    todayKey,
+    timezone: JHB_TIMEZONE,
+    source,
+    updatedAt: new Date(Math.max(forexFactoryCache.timestamp, fxStreetCache.timestamp) || nowMs).toISOString(),
+    events,
+  });
 });
 
 // Setup development or production server mode

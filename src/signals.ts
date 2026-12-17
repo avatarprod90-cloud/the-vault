@@ -206,7 +206,7 @@ function loadInitialWatchedSymbols(): SupportedSymbol[] {
 
 class TwelveDataSignalEngine {
   private interval = "1min";
-  private wsUrl = "wss://ws.twelvedata.com/v1/quotes/price?apikey=695d421c2d994867a121cfedfb554be8";
+  private wsUrl: string | null = null;
   private restUrl = "/api/twelvedata";
 
   private ws: WebSocket | null = null;
@@ -353,7 +353,7 @@ class TwelveDataSignalEngine {
   }
 
   public connectWS() {
-    if (this.wsPermissionsDenied) {
+    if (this.wsPermissionsDenied || !this.wsUrl) {
       return;
     }
 
